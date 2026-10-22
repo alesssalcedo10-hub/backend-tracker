@@ -1,6 +1,113 @@
 'use strict';
 const http = require('node:http');
 const { timingSafeEqual, createHash, randomUUID } = require('node:crypto');
+const {createPush}=(()=>{
+'use strict';
+const { createSign } = require('node:crypto');
+
+// Credencial exclusiva del servidor. Nunca se incluye en el APK ni en Git.
+function createPush({ serviceAccount, fetchImpl = fetch, now = Date.now, databaseAccess = false } = {}) {
+  if (!serviceAccount || !/^[a-z][a-z0-9-]{4,62}$/.test(serviceAccount.project_id || '') ||
+      !String(serviceAccount.client_email || '').endsWith('.iam.gserviceaccount.com') ||
+      !serviceAccount.private_key) throw Error('Configurar cuenta de servicio FCM');
+  let accessToken, expiresAt = 0, pending;
+  async function authenticate() {
+    if (accessToken && now() < expiresAt) return accessToken;
+    if (pending) return pending;
+    pending = (async () => {
+      const seconds = Math.floor(now() / 1000);
+      const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+      const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({
+        iss: serviceAccount.client_email,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging' + (databaseAccess ? ' https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email' : ''),
+        aud: 'https://oauth2.googleapis.com/token', iat: seconds, exp: seconds + 3600,
+      })}`;
+      const signature = createSign('RSA-SHA256').update(unsigned).sign(serviceAccount.private_key, 'base64url');
+      const response = await fetchImpl('https://oauth2.googleapis.com/token', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${unsigned}.${signature}` }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw Error('No se pudo autorizar FCM');
+      const data = await response.json();
+      if (!data.access_token || !(Number(data.expires_in) > 120)) throw Error('Respuesta OAuth invalida');
+      accessToken = data.access_token; expiresAt = now() + (Number(data.expires_in) - 120) * 1000;
+      return accessToken;
+    })().finally(() => { pending = undefined; });
+    return pending;
+  }
+  return {
+    accessToken: authenticate,
+    async send({ token, eventId, photoReady = false }) {
+      if (typeof token !== 'string' || token.length < 20 || token.length > 4096 ||
+          typeof eventId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(eventId)) throw Error('Destino o evento invalido');
+      const bearer = await authenticate();
+      const response = await fetchImpl(`https://fcm.googleapis.com/v1/projects/${serviceAccount.project_id}/messages:send`, {
+        method: 'POST', headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: {
+          token,
+          notification: { title: 'Aless · Movimiento detectado', body: photoReady ? 'El robot detectó movimiento. Abre la app para ver la fotografía.' : 'El robot detectó movimiento. La fotografía todavía no está disponible.' },
+          data: { eventId, type: 'robot_motion', photoReady: String(photoReady) },
+          android: { priority: 'HIGH', ttl: '300s', notification: { channel_id: 'robot_alerts', tag: eventId, sound: 'default' } },
+        } }), signal: AbortSignal.timeout(10000),
+      });
+      if (response.status === 401) { accessToken = undefined; expiresAt = 0; }
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) return { sent: true, name: data.name };
+      const unregistered = data.error?.details?.some(d => d.errorCode === 'UNREGISTERED') === true;
+      return { sent: false, unregistered, retryable: response.status === 401 || response.status === 429 || response.status >= 500 };
+    },
+  };
+}
+return {createPush};
+
+})();
+const {createAlerts}=(()=>{
+'use strict';
+// El robot consulta este estado aunque la app esté cerrada.
+function createAlerts({store,push,now=Date.now}) {
+  let queue=Promise.resolve(),lastScan=0,lastCapture=null;
+  const serial=fn=>{const task=queue.then(fn);queue=task.catch(()=>{});return task;};
+  async function notify(id,alert,token) {
+    if(alert.notificado || !token || !push) return;
+    const result=await push.send({token,eventId:id,photoReady:!!alert.foto});
+    if(result.sent) {alert.notificado=true;await store.write(`remoto/alertas/${id}`,alert);}
+    if(result.unregistered) await store.write('remoto/token',null);
+  }
+  return {
+    scan:()=>serial(async()=>{
+      if(now()-lastScan<3000)return lastCapture;
+      lastScan=now();
+      const events=await store.read('eventos',{orderBy:JSON.stringify('fecha_ms'),startAt:String(now()-120000),limitToLast:'20'})||{};
+      const [control, token]=await Promise.all([store.read('control'),store.read('remoto/token')]);
+      let capture=null;
+      for(const [id,event] of Object.entries(events).sort((a,b)=>b[1].fecha_ms-a[1].fecha_ms)){
+        if(!/^[A-Za-z0-9_-]{1,128}$/.test(id)||!['movimiento','captura'].includes(event.tipo)||event.fecha_ms<now()-120000||event.fecha_ms>now()+5000)continue;
+        let alert=await store.read(`remoto/alertas/${id}`);
+        if(!alert){
+          if(!control?.vigilancia || event.fecha_ms < control.revision)continue;
+          alert={fecha_ms:event.fecha_ms,tipo:event.tipo,creada_ms:now(),notificado:false};
+          await store.write(`remoto/alertas/${id}`,alert);
+        }
+        if(!alert.foto && now()-alert.creada_ms<60000)capture=capture||id;
+        if(alert.foto || now()-alert.creada_ms>=15000) await notify(id,alert,token);
+      }
+      lastCapture=capture;return capture;
+    }),
+    photo:(id,bytes)=>serial(async()=>{
+      if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))return false;
+      const alert=await store.read(`remoto/alertas/${id}`);
+      if(!alert||now()-alert.creada_ms>60000)return false;
+      if(!alert.foto){alert.foto=bytes.toString('base64');alert.capturada_ms=now();await store.write(`remoto/alertas/${id}`,alert);}
+      if(lastCapture===id)lastCapture=null;
+      await notify(id,alert,await store.read('remoto/token'));
+      return true;
+    }),
+  };
+}
+return {createAlerts};
+
+})();
 
 function equal(a, b) {
   return !!b && timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
@@ -36,7 +143,20 @@ function firebaseStore(env) {
   return { read: (path, query) => request(path, 'GET', undefined, query), write: (path, value) => request(path, 'PUT', value) };
 }
 
-function createServer({ env = process.env, store = firebaseStore(env), now = Date.now } = {}) {
+function adminStore(env,push) {
+  if(!/^https:\/\/[a-z0-9-]+\.(firebaseio\.com|firebasedatabase\.app)$/.test(env.FIREBASE_DATABASE))throw Error('Invalid database');
+  async function call(path,method,body,query={}) {
+    const params=new URLSearchParams(query);
+    const response=await fetch(`${env.FIREBASE_DATABASE}/usuarios/${encodeURIComponent(env.FIREBASE_UID)}/robots/guardian-01/${path}.json?${params}`,{method,headers:{Authorization:`Bearer ${await push.accessToken()}`,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
+    if(!response.ok)throw Error('Database unavailable');return response.json();
+  }
+  return {read:(path,q)=>call(path,'GET',undefined,q),write:(path,value)=>call(path,'PUT',value)};
+}
+function createServer({ env = process.env, store, now = Date.now, push } = {}) {
+  if(!push && env.FIREBASE_SERVICE_ACCOUNT)push=createPush({serviceAccount:JSON.parse(env.FIREBASE_SERVICE_ACCOUNT),databaseAccess:true});
+  store=store || (push?adminStore(env,push):firebaseStore(env));
+  const alerts=push?createAlerts({store,push,now}):null;
+  let captureId=null;
   let frame, frameAt = 0, viewUntil = 0, deviceAt = 0, motorCapable = false;
   let drive = { direction: 'stop', id: randomUUID(), expiresAt: 0 };
   let modeQueue = Promise.resolve();
@@ -52,7 +172,7 @@ function createServer({ env = process.env, store = firebaseStore(env), now = Dat
   const server = http.createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
-      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 2 });
+      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 3 });
       const device = path.startsWith('/device/');
       const expected = device ? env.ROBOT_DEVICE_TOKEN : env.ROBOT_OWNER_TOKEN;
       const auth = req.headers.authorization || '';
@@ -62,14 +182,37 @@ function createServer({ env = process.env, store = firebaseStore(env), now = Dat
         deviceAt = now(); motorCapable = b.motorWatchdog === 'local-800ms-v1';
         return json(res, 200, { video: viewUntil > now(), direction: motorEnabled() && drive.expiresAt > now() ? drive.direction : 'stop', commandId: drive.id, remainingMs: Math.max(0, Math.min(800, drive.expiresAt - now())) });
       }
-      if (path === '/device/camera-state' && req.method === 'GET') return json(res, 200, { video: viewUntil > now() });
+      if (path === '/device/camera-state' && req.method === 'GET') {
+        if(alerts) {captureId=await alerts.scan();}
+        return json(res, 200, { video: viewUntil > now(), captureId });
+      }
       if (path === '/device/frame' && req.method === 'POST') {
         if (!String(req.headers['content-type']).startsWith('image/jpeg')) return json(res, 415, { error: 'JPEG required' });
         const bytes = await body(req, 200000);
         if (bytes.length < 4 || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) return json(res, 400, { error: 'Invalid JPEG' });
-        frame = bytes; frameAt = now(); return json(res, 200, { received: true });
+        frame = bytes; frameAt = now();
+        const id=req.headers['x-capture-id'];
+        if(alerts && typeof id==='string'){
+          const saved=await alerts.photo(id,bytes);
+          if(!saved)return json(res,409,{error:'Captura vencida'});
+          if(captureId===id)captureId=null;
+        }
+        return json(res, 200, { received: true });
       }
       if (device) return json(res, 404, { error: 'Ruta no disponible' });
+      if(path==='/api/push-token' && req.method==='POST') {
+        if(!alerts)return json(res,503,{error:'Notificaciones pendientes de configurar'});
+        const b=JSON.parse((await body(req,5000)).toString());
+        if(typeof b.token!=='string'||b.token.length<20||b.token.length>4096)return json(res,400,{error:'Token invalido'});
+        await store.write('remoto/token',b.token);return json(res,200,{registered:true});
+      }
+      if(path.startsWith('/api/photo/') && req.method==='GET') {
+        const id=path.slice('/api/photo/'.length);
+        if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))return json(res,400,{error:'Evento invalido'});
+        const alert=await store.read(`remoto/alertas/${id}`);
+        if(!alert?.foto)return json(res,404,{error:'Fotografia no disponible'});
+        res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'no-store'});return res.end(Buffer.from(alert.foto,'base64'));
+      }
       if (path === '/api/history' && req.method === 'GET') {
         const before = new URL(req.url,'http://localhost').searchParams.get('before');
         if(before && !/^[A-Za-z0-9_-]{1,160}$/.test(before)) return json(res,400,{error:'Cursor invalido'});
