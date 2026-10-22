@@ -22,17 +22,18 @@ function firebaseStore(env) {
     })().finally(() => { authTask = null; });
     return authTask;
   }
-  async function request(path, method = 'GET', body) {
+  async function request(path, method = 'GET', body, query = {}) {
     await auth();
     const base = env.FIREBASE_DATABASE;
     if (!/^https:\/\/[a-z0-9-]+\.(firebaseio\.com|firebasedatabase\.app)$/.test(base)) throw Error('Invalid database');
-    const url = `${base}/usuarios/${encodeURIComponent(env.FIREBASE_UID)}/robots/guardian-01/${path}.json?auth=${encodeURIComponent(token)}`;
+    const params = new URLSearchParams({auth:token,...query});
+    const url = `${base}/usuarios/${encodeURIComponent(env.FIREBASE_UID)}/robots/guardian-01/${path}.json?${params}`;
     const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000) });
     if (r.status === 401) { token = ''; expires = 0; }
     if (!r.ok) throw Error('Database unavailable');
     return r.json();
   }
-  return { read: path => request(path), write: (path, value) => request(path, 'PUT', value) };
+  return { read: (path, query) => request(path, 'GET', undefined, query), write: (path, value) => request(path, 'PUT', value) };
 }
 
 function createServer({ env = process.env, store = firebaseStore(env), now = Date.now } = {}) {
@@ -51,7 +52,7 @@ function createServer({ env = process.env, store = firebaseStore(env), now = Dat
   const server = http.createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
-      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 1 });
+      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 2 });
       const device = path.startsWith('/device/');
       const expected = device ? env.ROBOT_DEVICE_TOKEN : env.ROBOT_OWNER_TOKEN;
       const auth = req.headers.authorization || '';
@@ -69,6 +70,15 @@ function createServer({ env = process.env, store = firebaseStore(env), now = Dat
         frame = bytes; frameAt = now(); return json(res, 200, { received: true });
       }
       if (device) return json(res, 404, { error: 'Ruta no disponible' });
+      if (path === '/api/history' && req.method === 'GET') {
+        const before = new URL(req.url,'http://localhost').searchParams.get('before');
+        if(before && !/^[A-Za-z0-9_-]{1,160}$/.test(before)) return json(res,400,{error:'Cursor invalido'});
+        const query = {orderBy:JSON.stringify('$key'),limitToLast:before?'52':'51',...(before?{endAt:JSON.stringify(before)}:{})};
+        const raw = await store.read('eventos',query) || {};
+        const sorted = Object.entries(raw).filter(([id])=>!before||id<before).sort(([a],[b])=>a<b?1:a>b?-1:0);
+        const items=sorted.slice(0,50).map(([id,data])=>({id,...data}));
+        return json(res,200,{items,next:sorted.length>50?items.at(-1).id:null});
+      }
       if (path === '/api/status' && req.method === 'GET') {
         const [state, ack, control] = await Promise.all(['estado', 'funcionamiento', 'control'].map(p => store.read(p)));
         return json(res, 200, { state, ack, control, serverTime: now(), cameraAgeMs: frameAt ? now() - frameAt : null, motorsEnabled: motorEnabled(), deviceOnline: online() });
