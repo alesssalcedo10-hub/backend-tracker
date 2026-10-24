@@ -173,7 +173,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   const server = http.createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
-      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 4 });
+      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 5 });
       const device = path.startsWith('/device/');
       const expected = device ? env.ROBOT_DEVICE_TOKEN : env.ROBOT_OWNER_TOKEN;
       const auth = req.headers.authorization || '';
@@ -217,11 +217,16 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       if (path === '/api/history' && req.method === 'GET') {
         const before = new URL(req.url,'http://localhost').searchParams.get('before');
         if(before && !/^[A-Za-z0-9_-]{1,160}$/.test(before)) return json(res,400,{error:'Cursor invalido'});
-        const query = {orderBy:JSON.stringify('$key'),limitToLast:before?'52':'51',...(before?{endAt:JSON.stringify(before)}:{})};
-        const raw = await store.read('eventos',query) || {};
-        const sorted = Object.entries(raw).filter(([id])=>!before||id<before).sort(([a],[b])=>a<b?1:a>b?-1:0);
-        const items=sorted.slice(0,50).map(([id,data])=>({id,...data}));
-        return json(res,200,{items,next:sorted.length>50?items.at(-1).id:null});
+        // Los IDs del firmware son aleatorios: no representan el orden de captura.
+        const raw = await store.read('eventos') || {};
+        const stamp = value => Number.isFinite(Number(value?.fecha_ms)) ? Number(value.fecha_ms) : 0;
+        const sorted = Object.entries(raw).filter(([,value])=>value && typeof value==='object')
+          .sort(([a,av],[b,bv])=>stamp(bv)-stamp(av)||(a<b?1:a>b?-1:0));
+        const cursor = before ? sorted.findIndex(([id])=>id===before) : -1;
+        if(before && cursor<0)return json(res,400,{error:'Actualiza el historial para continuar'});
+        const remaining=sorted.slice(cursor+1);
+        const items=remaining.slice(0,30).map(([id,data])=>({...data,id}));
+        return json(res,200,{items,next:remaining.length>30?items.at(-1).id:null,total:sorted.length});
       }
       if (path === '/api/status' && req.method === 'GET') {
         const [state, ack, control] = await Promise.all(['estado', 'funcionamiento', 'control'].map(p => store.read(p)));
