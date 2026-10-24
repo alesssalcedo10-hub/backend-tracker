@@ -38,7 +38,7 @@ function createPush({ serviceAccount, fetchImpl = fetch, now = Date.now, databas
   }
   return {
     accessToken: authenticate,
-    async send({ token, eventId, photoReady = false }) {
+    async send({ token, eventId, photoReady = false, photoSkipped = false }) {
       if (typeof token !== 'string' || token.length < 20 || token.length > 4096 ||
           typeof eventId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(eventId)) throw Error('Destino o evento invalido');
       const bearer = await authenticate();
@@ -46,7 +46,7 @@ function createPush({ serviceAccount, fetchImpl = fetch, now = Date.now, databas
         method: 'POST', headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: {
           token,
-          notification: { title: 'Aless · Movimiento detectado', body: photoReady ? 'El robot detectó movimiento. Abre la app para ver la fotografía.' : 'El robot detectó movimiento. La fotografía todavía no está disponible.' },
+          notification: { title: 'Aless · Movimiento detectado', body: photoReady ? 'El robot detectó movimiento. Abre la app para ver la fotografía.' : photoSkipped ? 'Movimiento detectado mientras mirabas el vídeo en vivo. No se guardó fotografía.' : 'El robot detectó movimiento. La fotografía todavía no está disponible.' },
           data: { eventId, type: 'robot_motion', photoReady: String(photoReady) },
           android: { priority: 'HIGH', ttl: '300s', notification: { channel_id: 'robot_alerts', tag: eventId, sound: 'default' } },
         } }), signal: AbortSignal.timeout(10000),
@@ -65,12 +65,12 @@ return {createPush};
 const {createAlerts}=(()=>{
 'use strict';
 // El robot consulta este estado aunque la app esté cerrada.
-function createAlerts({store,push,now=Date.now}) {
+function createAlerts({store,push,now=Date.now,isLive=()=>false}) {
   let queue=Promise.resolve(),lastScan=0,lastCapture=null;
   const serial=fn=>{const task=queue.then(fn);queue=task.catch(()=>{});return task;};
   async function notify(id,alert,token) {
     if(alert.notificado || !token || !push) return;
-    const result=await push.send({token,eventId:id,photoReady:!!alert.foto});
+    const result=await push.send({token,eventId:id,photoReady:!!alert.foto,photoSkipped:alert.captura_omitida===true});
     if(result.sent) {alert.notificado=true;await store.write(`remoto/alertas/${id}`,alert);}
     if(result.unregistered) await store.write('remoto/token',null);
   }
@@ -89,15 +89,20 @@ function createAlerts({store,push,now=Date.now}) {
           alert={fecha_ms:event.fecha_ms,tipo:event.tipo,creada_ms:now(),notificado:false};
           await store.write(`remoto/alertas/${id}`,alert);
         }
-        if(!alert.foto && now()-alert.creada_ms<60000)capture=capture||id;
-        if(alert.foto || now()-alert.creada_ms>=15000) await notify(id,alert,token);
+        // En vivo solo se registra el evento y se avisa; no se archivan fotogramas.
+        if(isLive() && !alert.foto && !alert.captura_omitida){
+          alert.captura_omitida=true;alert.motivo_sin_foto='video_en_vivo';
+          await store.write(`remoto/alertas/${id}`,alert);
+        }
+        if(!isLive() && !alert.foto && !alert.captura_omitida && now()-alert.creada_ms<60000)capture=capture||id;
+        if(alert.foto || alert.captura_omitida || now()-alert.creada_ms>=15000) await notify(id,alert,token);
       }
       lastCapture=capture;return capture;
     }),
     photo:(id,bytes)=>serial(async()=>{
       if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))return false;
       const alert=await store.read(`remoto/alertas/${id}`);
-      if(!alert||now()-alert.creada_ms>60000)return false;
+      if(!alert||alert.captura_omitida||isLive()||now()-alert.creada_ms>60000)return false;
       if(!alert.foto){alert.foto=bytes.toString('base64');alert.capturada_ms=now();await store.write(`remoto/alertas/${id}`,alert);}
       if(lastCapture===id)lastCapture=null;
       await notify(id,alert,await store.read('remoto/token'));
@@ -155,8 +160,15 @@ function adminStore(env,push) {
 function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   if(!push && env.FIREBASE_SERVICE_ACCOUNT)push=createPush({serviceAccount:JSON.parse(env.FIREBASE_SERVICE_ACCOUNT),databaseAccess:true});
   store=store || (push?adminStore(env,push):firebaseStore(env));
-  const alerts=push?createAlerts({store,push,now}):null;
+  const alerts=push?createAlerts({store,push,now,isLive:()=>viewUntil>now()}):null;
   let captureId=null;
+  let scanning = false, lastScanStart = -Infinity;
+  function scanInBackground() {
+    if(!alerts || scanning || now()-lastScanStart<3000)return;
+    scanning=true;lastScanStart=now();
+    alerts.scan().then(id=>{captureId=id;}).catch(()=>{captureId=null;})
+      .finally(()=>{scanning=false;});
+  }
   let viewers = 0;
   let frame, frameAt = 0, viewUntil = 0, deviceAt = 0, motorCapable = false;
   let drive = { direction: 'stop', id: randomUUID(), expiresAt: 0 };
@@ -173,7 +185,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   const server = http.createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
-      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 5 });
+      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 6 });
       const device = path.startsWith('/device/');
       const expected = device ? env.ROBOT_DEVICE_TOKEN : env.ROBOT_OWNER_TOKEN;
       const auth = req.headers.authorization || '';
@@ -184,8 +196,9 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
         return json(res, 200, { video: viewUntil > now(), direction: motorEnabled() && drive.expiresAt > now() ? drive.direction : 'stop', commandId: drive.id, remainingMs: Math.max(0, Math.min(800, drive.expiresAt - now())) });
       }
       if (path === '/device/camera-state' && req.method === 'GET') {
-        if(alerts) {captureId=await alerts.scan();}
-        return json(res, 200, { video: viewUntil > now(), captureId });
+        scanInBackground();
+        const live=viewUntil>now();
+        return json(res, 200, { video: live, captureId:live?null:captureId, mode:live?'live':'automatic' });
       }
       if (path === '/device/frame' && req.method === 'POST') {
         if (!String(req.headers['content-type']).startsWith('image/jpeg')) return json(res, 415, { error: 'JPEG required' });
@@ -193,7 +206,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
         if (bytes.length < 4 || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) return json(res, 400, { error: 'Invalid JPEG' });
         frame = bytes; frameAt = now();
         const id=req.headers['x-capture-id'];
-        if(alerts && typeof id==='string'){
+        if(alerts && typeof id==='string' && viewUntil<=now()){
           const saved=await alerts.photo(id,bytes);
           if(!saved)return json(res,409,{error:'Captura vencida'});
           if(captureId===id)captureId=null;
@@ -230,7 +243,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       }
       if (path === '/api/status' && req.method === 'GET') {
         const [state, ack, control] = await Promise.all(['estado', 'funcionamiento', 'control'].map(p => store.read(p)));
-        return json(res, 200, { state, ack, control, serverTime: now(), cameraAgeMs: frameAt ? now() - frameAt : null, motorsEnabled: motorEnabled(), deviceOnline: online() });
+        return json(res, 200, { state, ack, control, serverTime: now(), cameraAgeMs: frameAt ? now() - frameAt : null, cameraMode:viewUntil>now()?'live':'automatic', automaticPhotos:viewUntil<=now(), motorsEnabled: motorEnabled(), deviceOnline: online() });
       }
       if (path === '/api/vigilance' && req.method === 'POST') {
         const b = JSON.parse((await body(req, 2048)).toString());
