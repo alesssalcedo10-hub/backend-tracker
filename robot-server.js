@@ -157,6 +157,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   store=store || (push?adminStore(env,push):firebaseStore(env));
   const alerts=push?createAlerts({store,push,now}):null;
   let captureId=null;
+  let viewers = 0;
   let frame, frameAt = 0, viewUntil = 0, deviceAt = 0, motorCapable = false;
   let drive = { direction: 'stop', id: randomUUID(), expiresAt: 0 };
   let modeQueue = Promise.resolve();
@@ -172,7 +173,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   const server = http.createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
-      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 3 });
+      if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 4 });
       const device = path.startsWith('/device/');
       const expected = device ? env.ROBOT_DEVICE_TOKEN : env.ROBOT_OWNER_TOKEN;
       const auth = req.headers.authorization || '';
@@ -242,6 +243,27 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
         const b = JSON.parse((await body(req, 1024)).toString());
         viewUntil = b.enabled === true ? now() + 15000 : 0;
         return json(res, 200, { active: viewUntil > now() });
+      }
+      if (path === '/api/stream' && req.method === 'GET') {
+        if (viewers >= 3) return json(res, 429, {error:'Demasiadas vistas abiertas'});
+        viewers++;
+        res.writeHead(200, {'Content-Type':'multipart/x-mixed-replace; boundary=alessframe', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no'});
+        res.flushHeaders();
+        let sent = -1, blocked = false, closed = false;
+        const started = now();
+        const cleanup = () => { if(closed)return; closed=true; viewers--; clearInterval(tick); };
+        res.on('close',cleanup);
+        res.on('error',cleanup);
+        res.on('drain',()=>{blocked=false;});
+        const tick = setInterval(()=>{
+          if(closed)return;
+          if(viewUntil <= now() || now()-Math.max(frameAt,started)>10000){res.end();cleanup();return;}
+          if(blocked || !frame || frameAt===sent || now()-frameAt>5000)return;
+          sent=frameAt;
+          const head=Buffer.from('--alessframe\r\nContent-Type: image/jpeg\r\nContent-Length: '+frame.length+'\r\nX-Frame-Time: '+frameAt+'\r\n\r\n');
+          blocked=!res.write(Buffer.concat([head,frame,Buffer.from('\r\n')]));
+        },100);
+        return;
       }
       if (path === '/api/frame' && req.method === 'GET') {
         if (!frame || now() - frameAt > 5000) return json(res, 503, { error: 'Camara sin imagen reciente' });
