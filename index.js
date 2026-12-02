@@ -116,6 +116,14 @@ async function evaluarGeocerca(p) {
 }
 
 
+let muestrasListas;
+function prepararMuestras() {
+  if (!muestrasListas) muestrasListas = (async () => {
+    await pool.query('ALTER TABLE ubicaciones ADD COLUMN IF NOT EXISTS muestra_id UUID');
+    await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS ubicaciones_muestra_uuid ON ubicaciones(muestra_id)');
+  })().catch(err => { muestrasListas = null; throw err; });
+  return muestrasListas;
+}
 // Guardar ubicación desde el celular
 app.post('/api/ubicacion', async (req, res) => {
   const { dispositivo_id, latitud, longitud, fecha_hora } = req.body;
@@ -125,17 +133,20 @@ app.post('/api/ubicacion', async (req, res) => {
   }
 
   try {
+    const muestra = req.body.muestra_id || null;
+    if (muestra && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(muestra)) return res.status(400).json({error:'Identificador inválido'});
+    await prepararMuestras();
     const query = `
-      INSERT INTO ubicaciones (dispositivo_id, latitud, longitud, fecha_hora, geom)
-      VALUES ($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($3, $2), 4326))
+      INSERT INTO ubicaciones (dispositivo_id, latitud, longitud, fecha_hora, geom, muestra_id)
+      VALUES ($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($3, $2), 4326), $5) ON CONFLICT (muestra_id) DO NOTHING
       RETURNING id;
     `;
-    const values = [dispositivo_id, latitud, longitud, fecha_hora || new Date()];
+    const values = [dispositivo_id, latitud, longitud, fecha_hora || new Date(), muestra];
     await pool.query(query, values);
     let geocerca_actualizada = true;
     try { await evaluarGeocerca({...req.body,fecha_hora:values[3]}); }
     catch(error) { geocerca_actualizada=false;console.error('Evaluar geocerca:',error.code||error.name); }
-    res.status(201).json({ status: 'OK', geocerca_actualizada });
+    res.status(201).json({ status: 'OK', muestra_id: muestra, geocerca_actualizada });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error interno en la base de datos' });
