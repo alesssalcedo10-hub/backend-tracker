@@ -192,7 +192,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   let drive = { direction: 'stop', id: randomUUID(), expiresAt: 0 };
   let modeQueue = Promise.resolve();
   let lastDriveSeq = 0;
-  let patrol = false, boot = '';
+  let patrol = false, boot = '', patrolUntil = Infinity;
 
   function json(res, code, data) { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); }
   async function body(req, max) {
@@ -213,7 +213,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       if (path === '/device/poll' && req.method === 'POST') {
         const b = JSON.parse((await body(req, 2048)).toString());
         const session = typeof b.patrolBoot === 'string' ? b.patrolBoot : '';
-        if (!online() || boot !== session || !session) patrol = false;
+        if (!online() || boot !== session || !session || now() >= patrolUntil) patrol = false;
         boot = session;
         deviceAt = now(); motorCapable = b.motorWatchdog === 'local-800ms-v1';
         if (patrol && motorEnabled()) return json(res, 200, { video: viewUntil > now(), direction: 'patrol', commandId: randomUUID(), remainingMs: 800 });
@@ -329,6 +329,8 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
         lastDriveSeq = b.sequence;
         if (b.direction !== 'stop' && !motorEnabled()) return json(res, 409, { error: 'Motores sin habilitar o robot desconectado' });
         if (b.direction === 'patrol' && !boot) return json(res, 409, {error:'Actualiza el firmware del ESP32 principal'});
+        if (b.durationMs !== undefined && (!Number.isInteger(b.durationMs) || b.durationMs < 100 || b.durationMs > 30000)) return json(res,400,{error:'Duración inválida'});
+        patrolUntil = b.durationMs ? now()+b.durationMs : Infinity;
         patrol = b.direction === 'patrol';
         drive = { direction: patrol ? 'stop' : b.direction, id: randomUUID(), expiresAt: b.direction === 'stop' ? 0 : now() + 800 };
         return json(res, 200, { accepted: true, commandId: drive.id });
