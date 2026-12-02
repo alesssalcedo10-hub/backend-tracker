@@ -203,7 +203,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       if (path === '/device/poll' && req.method === 'POST') {
         const b = JSON.parse((await body(req, 2048)).toString());
         const session = typeof b.patrolBoot === 'string' ? b.patrolBoot : '';
-        if (!online() || boot !== session || !session || now() >= patrolUntil) patrol = false;
+        if (boot !== session || !session || now() >= patrolUntil) patrol = false;
         boot = session;
         deviceAt = now(); motorCapable = b.motorWatchdog === 'local-800ms-v1';
         if (patrol && motorEnabled()) return json(res, 200, { video: viewUntil > now(), direction: 'patrol', commandId: randomUUID(), remainingMs: 800 });
