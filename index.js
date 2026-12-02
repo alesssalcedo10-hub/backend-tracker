@@ -142,6 +142,13 @@ app.post('/api/ubicacion', async (req, res) => {
   }
 });
 
+function dbFailure(err) {
+  const code = err.code || '';
+  if (/tenant or user not found/i.test(err.message)) return 'proyecto_no_disponible';
+  if (/password authentication/i.test(err.message)) return 'credenciales';
+  if (/^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ETIMEDOUT|28P01|42P01|42703|57P03)$/.test(code)) return code;
+  return 'conexion_o_consulta';
+}
 // Obtener última ubicación para la App Web
 app.get('/api/ubicacion/:dispositivo_id/ultima', async (req, res) => {
   const { dispositivo_id } = req.params;
@@ -163,7 +170,7 @@ app.get('/api/ubicacion/:dispositivo_id/ultima', async (req, res) => {
     res.json(result.rows[0]);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: 'Error interno' });
+    res.status(500).json({ error: 'Error interno', causa: dbFailure(err) });
   }
 });
 

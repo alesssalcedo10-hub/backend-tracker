@@ -174,6 +174,8 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
   let drive = { direction: 'stop', id: randomUUID(), expiresAt: 0 };
   let modeQueue = Promise.resolve();
   let lastDriveSeq = 0;
+  let patrol = false, boot = '';
+
   function json(res, code, data) { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); }
   async function body(req, max) {
     const parts = []; let size = 0;
@@ -192,7 +194,11 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       if (!expected || expected.length < 32 || !equal(auth, `Bearer ${expected}`)) return json(res, 401, { error: 'Acceso no autorizado' });
       if (path === '/device/poll' && req.method === 'POST') {
         const b = JSON.parse((await body(req, 2048)).toString());
+        const session = typeof b.patrolBoot === 'string' ? b.patrolBoot : '';
+        if (!online() || boot !== session || !session) patrol = false;
+        boot = session;
         deviceAt = now(); motorCapable = b.motorWatchdog === 'local-800ms-v1';
+        if (patrol && motorEnabled()) return json(res, 200, { video: viewUntil > now(), direction: 'patrol', commandId: randomUUID(), remainingMs: 800 });
         return json(res, 200, { video: viewUntil > now(), direction: motorEnabled() && drive.expiresAt > now() ? drive.direction : 'stop', commandId: drive.id, remainingMs: Math.max(0, Math.min(800, drive.expiresAt - now())) });
       }
       if (path === '/device/camera-state' && req.method === 'GET') {
@@ -243,7 +249,7 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       }
       if (path === '/api/status' && req.method === 'GET') {
         const [state, ack, control] = await Promise.all(['estado', 'funcionamiento', 'control'].map(p => store.read(p)));
-        return json(res, 200, { state, ack, control, serverTime: now(), cameraAgeMs: frameAt ? now() - frameAt : null, cameraMode:viewUntil>now()?'live':'automatic', automaticPhotos:viewUntil<=now(), motorsEnabled: motorEnabled(), deviceOnline: online() });
+        return json(res, 200, { state, ack, control, serverTime: now(), cameraAgeMs: frameAt ? now() - frameAt : null, cameraMode:viewUntil>now()?'live':'automatic', automaticPhotos:viewUntil<=now(), patrolAvailable: !!boot && motorEnabled(), patrolActive: patrol && motorEnabled(), motorsEnabled: motorEnabled(), deviceOnline: online() });
       }
       if (path === '/api/vigilance' && req.method === 'POST') {
         const b = JSON.parse((await body(req, 2048)).toString());
@@ -289,11 +295,13 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
       }
       if (path === '/api/drive' && req.method === 'POST') {
         const b = JSON.parse((await body(req, 1024)).toString());
-        if (!['stop','forward','backward','left','right'].includes(b.direction)) return json(res, 400, { error: 'Direccion invalida' });
+        if (!['stop','forward','backward','left','right','patrol'].includes(b.direction)) return json(res, 400, { error: 'Direccion invalida' });
         if (!Number.isSafeInteger(b.sequence) || b.sequence <= lastDriveSeq) return json(res, 409, { error: 'Orden de movimiento antigua' });
         lastDriveSeq = b.sequence;
         if (b.direction !== 'stop' && !motorEnabled()) return json(res, 409, { error: 'Motores sin habilitar o robot desconectado' });
-        drive = { direction: b.direction, id: randomUUID(), expiresAt: b.direction === 'stop' ? 0 : now() + 800 };
+        if (b.direction === 'patrol' && !boot) return json(res, 409, {error:'Actualiza el firmware del ESP32 principal'});
+        patrol = b.direction === 'patrol';
+        drive = { direction: patrol ? 'stop' : b.direction, id: randomUUID(), expiresAt: b.direction === 'stop' ? 0 : now() + 800 };
         return json(res, 200, { accepted: true, commandId: drive.id });
       }
       return json(res, 404, { error: 'Ruta no disponible' });
