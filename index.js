@@ -147,7 +147,10 @@ function dbFailure(err) {
   if (/tenant or user not found/i.test(err.message)) return 'proyecto_no_disponible';
   if (/password authentication/i.test(err.message)) return 'credenciales';
   if (/^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ETIMEDOUT|28P01|42P01|42703|57P03)$/.test(code)) return code;
-  return 'conexion_o_consulta';
+  if (/circuit breaker|unable to establish connection|database.*unavailable|project.*paused/i.test(err.message)) return 'origen_postgres_no_disponible';
+  if (/termination|terminated|closed|disconnect/i.test(err.message)) return 'conexion_interrumpida';
+  if (/timeout/i.test(err.message)) return 'tiempo_agotado';
+  return /^[A-Z0-9_]{3,35}$/.test(code) ? code : 'conexion_o_consulta';
 }
 // Obtener última ubicación para la App Web
 app.get('/api/ubicacion/:dispositivo_id/ultima', async (req, res) => {
