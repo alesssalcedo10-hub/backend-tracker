@@ -169,24 +169,6 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
     alerts.scan().then(id=>{captureId=id;}).catch(()=>{captureId=null;})
       .finally(()=>{scanning=false;});
   }
-  // Reenvía únicamente al servicio GPS de este proyecto. El borrado exige el acuse de la misma muestra.
-  let sincronizando = false;
-  async function enviarUbicaciones() {
-    if (sincronizando) return;
-    sincronizando = true;
-    try {
-      const pendientes = await store.read('remoto/gpsPendiente', {orderBy:'"$key"', limitToFirst:'25'}) || {};
-      for (const [key, sample] of Object.entries(pendientes).sort(([a],[b]) => a.localeCompare(b))) {
-        const r = await fetch('https://backend-tracker-2.onrender.com/api/ubicacion', {
-          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(sample),
-          signal:AbortSignal.timeout(10000)
-        });
-        if (!r.ok || (await r.json()).muestra_id !== sample.muestra_id) break;
-        await store.write('remoto/gpsPendiente/' + key, null);
-      }
-    } catch { /* La muestra sigue en Firebase hasta recibir la confirmación. */ }
-    finally { sincronizando = false; }
-  }
   let viewers = 0;
   let frame, frameAt = 0, viewUntil = 0, deviceAt = 0, motorCapable = false;
   let drive = { direction: 'stop', id: randomUUID(), expiresAt: 0 };
@@ -206,6 +188,14 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
       if (path === '/health' && req.method === 'GET') return json(res, 200, { service: 'Aless Robot', version: 6 });
+      // El mapa compartido ya publica la última posición de celular_01. El historial sigue privado.
+      if (path === '/mapa/celular_01/ultima' && req.method === 'GET') {
+        const rows = await store.read('remoto/ubicaciones/celular_01', {orderBy:'"$key"',limitToLast:'1'});
+        const latest = Object.values(rows || {})[0];
+        if (!latest) return json(res,404,{error:'Todavía no hay ubicación compartida'});
+        const {dispositivo_id,latitud,longitud,fecha_hora}=latest;
+        return json(res,200,{dispositivo_id,latitud,longitud,fecha_hora});
+      }
       const device = path.startsWith('/device/');
       const expected = device ? env.ROBOT_DEVICE_TOKEN : env.ROBOT_OWNER_TOKEN;
       const auth = req.headers.authorization || '';
@@ -238,15 +228,15 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
         return json(res, 200, { received: true });
       }
       if (device) return json(res, 404, { error: 'Ruta no disponible' });
-      if(path==='/api/ubicacion-respaldo' && req.method==='POST') {
+      if(path==='/api/ubicacion' && req.method==='POST') {
         const b=JSON.parse((await body(req,4096)).toString());
         const fecha=Date.parse(b.fecha_hora);
         if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(b.muestra_id) ||
-            !/^[A-Za-z0-9_-]{1,80}$/.test(b.dispositivo_id) || !Number.isFinite(fecha) ||
+            typeof b.dispositivo_id !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(b.dispositivo_id) || !Number.isFinite(fecha) ||
             !Number.isFinite(b.latitud) || Math.abs(b.latitud)>90 || !Number.isFinite(b.longitud) || Math.abs(b.longitud)>180)
           return json(res,400,{error:'Muestra inválida'});
         const key=String(fecha).padStart(13,'0')+'_'+b.muestra_id;
-        await store.write('remoto/gpsPendiente/'+key,b);
+        await store.write('remoto/ubicaciones/'+b.dispositivo_id+'/'+key,b);
         return json(res,201,{muestra_id:b.muestra_id, almacenamiento:'firebase'});
       }
       if(path==='/api/push-token' && req.method==='POST') {
@@ -341,9 +331,6 @@ function createServer({ env = process.env, store, now = Date.now, push } = {}) {
     }
   });
   server.requestTimeout = 10000; server.headersTimeout = 10000;
-  const gpsTimer = setInterval(enviarUbicaciones, 30000);
-  gpsTimer.unref();
-  server.on('close', () => clearInterval(gpsTimer));
   return server;
 }
 if (require.main === module) {

@@ -116,14 +116,6 @@ async function evaluarGeocerca(p) {
 }
 
 
-let muestrasListas;
-function prepararMuestras() {
-  if (!muestrasListas) muestrasListas = (async () => {
-    await pool.query('ALTER TABLE ubicaciones ADD COLUMN IF NOT EXISTS muestra_id UUID');
-    await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS ubicaciones_muestra_uuid ON ubicaciones(muestra_id)');
-  })().catch(err => { muestrasListas = null; throw err; });
-  return muestrasListas;
-}
 // Guardar ubicación desde el celular
 app.post('/api/ubicacion', async (req, res) => {
   const { dispositivo_id, latitud, longitud, fecha_hora } = req.body;
@@ -133,40 +125,35 @@ app.post('/api/ubicacion', async (req, res) => {
   }
 
   try {
-    const muestra = req.body.muestra_id || null;
-    if (muestra && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(muestra)) return res.status(400).json({error:'Identificador inválido'});
-    await prepararMuestras();
     const query = `
-      INSERT INTO ubicaciones (dispositivo_id, latitud, longitud, fecha_hora, geom, muestra_id)
-      VALUES ($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($3, $2), 4326), $5) ON CONFLICT (muestra_id) DO NOTHING
+      INSERT INTO ubicaciones (dispositivo_id, latitud, longitud, fecha_hora, geom)
+      VALUES ($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($3, $2), 4326))
       RETURNING id;
     `;
-    const values = [dispositivo_id, latitud, longitud, fecha_hora || new Date(), muestra];
+    const values = [dispositivo_id, latitud, longitud, fecha_hora || new Date()];
     await pool.query(query, values);
     let geocerca_actualizada = true;
     try { await evaluarGeocerca({...req.body,fecha_hora:values[3]}); }
     catch(error) { geocerca_actualizada=false;console.error('Evaluar geocerca:',error.code||error.name); }
-    res.status(201).json({ status: 'OK', muestra_id: muestra, geocerca_actualizada });
+    res.status(201).json({ status: 'OK', geocerca_actualizada });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error interno en la base de datos' });
   }
 });
 
-function dbFailure(err) {
-  const code = err.code || '';
-  if (/tenant or user not found/i.test(err.message)) return 'proyecto_no_disponible';
-  if (/password authentication/i.test(err.message)) return 'credenciales';
-  if (/^(ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ETIMEDOUT|28P01|42P01|42703|57P03)$/.test(code)) return code;
-  if (/circuit breaker|unable to establish connection|database.*unavailable|project.*paused/i.test(err.message)) return 'origen_postgres_no_disponible';
-  if (/termination|terminated|closed|disconnect/i.test(err.message)) return 'conexion_interrumpida';
-  if (/timeout/i.test(err.message)) return 'tiempo_agotado';
-  return /^[A-Z0-9_]{3,35}$/.test(code) ? code : 'conexion_o_consulta';
-}
 // Obtener última ubicación para la App Web
 app.get('/api/ubicacion/:dispositivo_id/ultima', async (req, res) => {
   const { dispositivo_id } = req.params;
 
+  if (dispositivo_id === 'celular_01') {
+    try {
+      const upstream=await fetch('https://aless-robot-remoto.onrender.com/mapa/celular_01/ultima',{signal:AbortSignal.timeout(20000)});
+      if (upstream.ok) return res.set('Cache-Control','no-store').json(await upstream.json());
+      if (upstream.status!==404) return res.status(503).json({error:'Firebase temporalmente no disponible'});
+    } catch { return res.status(503).json({error:'Sin conexión con el servicio del robot'}); }
+    // Antes de la primera muestra en Firebase, conserva la última ubicación histórica si existe.
+  }
   try {
     const query = `
       SELECT dispositivo_id, latitud, longitud, fecha_hora
@@ -184,7 +171,8 @@ app.get('/api/ubicacion/:dispositivo_id/ultima', async (req, res) => {
     res.json(result.rows[0]);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: 'Error interno', causa: dbFailure(err) });
+    if (dispositivo_id === 'celular_01') return res.status(404).json({error:'Aún no hay ubicación en Firebase'});
+    res.status(500).json({ error: 'Error interno' });
   }
 });
 
